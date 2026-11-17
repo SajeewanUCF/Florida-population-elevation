@@ -88,8 +88,46 @@ _BASE      = os.path.dirname(os.path.abspath(__file__))
 DATA_PATH  = os.path.join(_BASE, "data", "population_by_elevation.parquet")
 COUNTY_SHP = os.path.join(_BASE, "data", "shp", "counties", "tl_2010_12_county10.shp")
 STATE_SHP  = os.path.join(_BASE, "data", "shp", "state",    "tl_2020_12_state.shp")
-DEM_PATH           = os.path.join(_BASE, "data", "dem_florida_100m.tif")
-WATER_MASK_PATH    = os.path.join(_BASE, "data", "water_mask_nlcd2021_fl.tif")
+# ── DEM source ────────────────────────────────────────────────────────────────
+# Default is the USGS 3DEP 1 arc-second (~30 m) seamless DEM; set
+# FL_DEM_PRODUCT=13 for 1/3 arc-second (~10 m). Lookup order:
+#   1. data/dem_florida_30m.tif — local mosaic from `python dem_3dep.py download`
+#   2. data/dem_florida_30m.vrt — small VRT that streams the USGS tiles (COGs)
+#   3. build that VRT on first run (needs internet; probes ~60 USGS tiles once)
+#   4. the old 3 arc-second (~90 m) data/dem_florida_100m.tif, with a warning
+# The coarse DEM is still used as DEM_COARSE_PATH to draw maps whose display
+# pixels are coarser than 90 m anyway (e.g. statewide), which saves streaming
+# hundreds of MB of 30 m data that would be averaged away.
+import dem_3dep
+
+DEM_PRODUCT     = os.environ.get("FL_DEM_PRODUCT", "1")
+if DEM_PRODUCT not in dem_3dep.PRODUCTS:
+    DEM_PRODUCT = "1"
+DEM_COARSE_PATH = os.path.join(_BASE, "data", "dem_florida_100m.tif")
+DEM_COARSE_RES_M = 90.0
+
+
+@st.cache_resource(show_spinner="Connecting to the USGS 3DEP DEM …")
+def _resolve_dem_source(product: str):
+    """Return (path, label, nominal_res_m) for the finest available DEM."""
+    label, res_m, _ = dem_3dep.PRODUCTS[product]
+    local_tif = dem_3dep.default_path(product, ".tif")
+    local_vrt = dem_3dep.default_path(product, ".vrt")
+    if os.path.exists(local_tif):
+        return local_tif, label, float(res_m)
+    if os.path.exists(local_vrt):
+        return local_vrt, label + " — streamed from USGS", float(res_m)
+    try:
+        return (dem_3dep.build_vrt(product, local_vrt),
+                label + " — streamed from USGS", float(res_m))
+    except Exception as _e:
+        print(f"[DEM] could not reach USGS 3DEP ({_e}); falling back to 90 m DEM", flush=True)
+    return DEM_COARSE_PATH, "3 arc-second DEM (~90 m) — USGS 3DEP unavailable", DEM_COARSE_RES_M
+
+
+DEM_PATH, DEM_LABEL, DEM_RES_M = _resolve_dem_source(DEM_PRODUCT)
+DEM_NODATA_SENTINEL = -1000.0   # dem_florida_100m.tif stores gaps as -999999 without a nodata tag
+WATER_MASK_PATH   = os.path.join(_BASE, "data", "water_mask_nlcd2021_fl.tif")
 HYDRO_CONNECT_PATH = os.path.join(_BASE, "data", "hydro_connect_threshold_m_V1.tif")
 _wp_local     = os.path.join(_BASE, "data", "worldpop_wgs84")
 WORLDPOP_DIR  = _wp_local if os.path.isdir(_wp_local) else r"E:\2026\Datasets\worldpop-data\wgs84"
@@ -513,15 +551,10 @@ def _infra_elev_bands(path: str, simplify_tol: float, county_wkt, county_bbox):
     # Sample DEM
     if not os.path.exists(DEM_PATH):
         return None
-    try:
-        with rasterio.open(DEM_PATH) as src:
-            nodata = src.nodata
-            elevs  = [v[0] for v in src.sample(zip(lons, lats))]
-    except Exception:
-        return None
+    elevs = _sample_dem(lons, lats)
 
     def _band(e):
-        if nodata is not None and abs(float(e) - float(nodata)) < 1:
+        if not np.isfinite(e):
             return None
         e = float(e)
         if e < 0:   return None
@@ -550,6 +583,123 @@ def _infra_hover_texts(gdf: "gpd.GeoDataFrame") -> list:
         f"<b>{n.strip() or '—'}</b>" + (f"<br>{c.strip()} County" if c.strip() else "")
         for n, c in zip(names, counties)
     ]
+
+
+DEM_OVERLAY_MAX_PX = 2048   # max image side; most counties fit at full 30 m
+
+
+def _read_dem_for_geom(geom_wgs84, max_px: int = DEM_OVERLAY_MAX_PX):
+    """
+    Read the DEM window covering `geom_wgs84` (shapely, EPSG:4326), decimated
+    so neither side exceeds `max_px`. Returns
+    (dem float32 m with NaN for nodata, transform, crs_string, poly_outside)
+    or (None, None, None, None).
+
+    Only the window is read (with HTTP range requests when DEM_PATH is the
+    streamed VRT), and decimated reads use the COG overviews. When decimation
+    would make display pixels >= 90 m anyway, the local 90 m DEM is read
+    instead: it looks the same at that scale and avoids streaming the
+    statewide 30 m mosaic just to average it away.
+    """
+    from math import ceil, floor
+    from rasterio.windows import Window
+    from rasterio.enums import Resampling
+    from rasterio.features import geometry_mask
+    from rasterio.transform import Affine
+    from rasterio.warp import transform_geom
+    from shapely.geometry import mapping, shape
+
+    def _window(src):
+        crs = src.crs.to_string() if src.crs else "EPSG:4269"
+        g = transform_geom("EPSG:4326", crs, mapping(geom_wgs84))
+        l, b, r, t = shape(g).bounds
+        T = src.transform
+        c0 = max(0, floor((l - T.c) / T.a))
+        c1 = min(src.width, ceil((r - T.c) / T.a))
+        r0 = max(0, floor((t - T.f) / T.e))
+        r1 = min(src.height, ceil((b - T.f) / T.e))
+        if c1 <= c0 or r1 <= r0:
+            return None, None, None, None
+        hh, ww = r1 - r0, c1 - c0
+        factor = max(1, ceil(max(hh, ww) / max_px))
+        return Window(c0, r0, ww, hh), factor, crs, g
+
+    path, res_m = DEM_PATH, DEM_RES_M
+    try:
+        with rasterio.open(path) as src:
+            win, factor, _, _ = _window(src)
+        if (win is not None and path != DEM_COARSE_PATH
+                and factor * res_m >= DEM_COARSE_RES_M
+                and os.path.exists(DEM_COARSE_PATH)
+                and not _is_lfs_pointer_stub(DEM_COARSE_PATH)):
+            path = DEM_COARSE_PATH
+
+        with rasterio.open(path) as src:
+            win, factor, crs, g = _window(src)
+            if win is None:
+                return None, None, None, None
+            out_h = ceil(win.height / factor)
+            out_w = ceil(win.width / factor)
+            arr = src.read(
+                1, window=win, out_shape=(out_h, out_w), masked=True,
+                resampling=Resampling.average if factor > 1 else Resampling.nearest,
+            )
+            transform = src.window_transform(win) * Affine.scale(
+                win.width / out_w, win.height / out_h,
+            )
+    except Exception as _e:
+        print(f"[DEM] read failed for {path}: {_e}", flush=True)
+        return None, None, None, None
+
+    dem = np.ma.filled(arr.astype(np.float32), np.nan)
+    dem[~(dem > DEM_NODATA_SENTINEL)] = np.nan     # untagged -999999 gaps (90 m DEM)
+    poly_outside = geometry_mask([g], out_shape=dem.shape, transform=transform, invert=False)
+    return dem, transform, crs, poly_outside
+
+
+def _water_mask_on_grid(shape, transform, crs):
+    """NLCD open-water mask (True = water) resampled onto an arbitrary raster grid."""
+    if not os.path.exists(WATER_MASK_PATH) or _is_lfs_pointer_stub(WATER_MASK_PATH):
+        return None
+    try:
+        from rasterio.warp import reproject as _reproject, Resampling as _RS
+        with rasterio.open(WATER_MASK_PATH) as wm:
+            out = np.full(shape, 255, dtype=np.uint8)
+            _reproject(
+                source=rasterio.band(wm, 1), destination=out,
+                src_transform=wm.transform, src_crs=wm.crs or "EPSG:4269",
+                dst_transform=transform, dst_crs=crs,
+                src_nodata=wm.nodata, dst_nodata=255,
+                resampling=_RS.nearest,
+            )
+        return out == 1            # 1 = open water (NLCD class 11), 0 = land
+    except Exception as _e:
+        print(f"[DEM] water mask resample failed: {_e}", flush=True)
+        return None
+
+
+def _sample_dem(lons, lats) -> np.ndarray:
+    """DEM elevation (m, NAVD88) at each lon/lat point; NaN for nodata / outside."""
+    lons, lats = list(lons), list(lats)
+    out = np.full(len(lons), np.nan, dtype=np.float64)
+    if not lons or not os.path.exists(DEM_PATH) or _is_lfs_pointer_stub(DEM_PATH):
+        return out
+    try:
+        with rasterio.open(DEM_PATH) as src:
+            xs, ys = lons, lats
+            if src.crs and src.crs.to_epsg() not in (4269, 4326):
+                from rasterio.warp import transform as _xy
+                xs, ys = _xy("EPSG:4326", src.crs, lons, lats)
+            nd = src.nodata
+            vals = np.array([v[0] for v in src.sample(zip(xs, ys))], dtype=np.float64)
+    except Exception as _e:
+        print(f"[DEM] point sampling failed: {_e}", flush=True)
+        return out
+    bad = ~np.isfinite(vals) | (vals <= DEM_NODATA_SENTINEL)
+    if nd is not None:
+        bad |= np.abs(vals - float(nd)) < 1
+    vals[bad] = np.nan
+    return vals
 
 
 def _rgba_to_mercator_png(rgba, transform, src_crs, step_h=1, step_w=1):
@@ -595,61 +745,38 @@ def _rgba_to_mercator_png(rgba, transform, src_crs, step_h=1, step_w=1):
 @st.cache_data(show_spinner="Reading DEM …")
 def get_dem_overlay(geom_wkt: str, unit_k: str):
     """
-    Clip the 10 m DEM to a county geometry, colorize with 5 elevation classes,
-    and return (data_uri_png, [west, south, east, north], hover_dict).
+    Clip the DEM (USGS 3DEP ~30 m by default, see DEM_PATH) to a county or state
+    geometry, colorize it by elevation class, and return
+    (data_uri_png, [west, south, east, north], hover_dict).
     Returns (None, None, None) if the DEM is missing or clipping fails.
-    """
-    if not os.path.exists(DEM_PATH):
-        return None, None, None
 
+    The image is capped at DEM_OVERLAY_MAX_PX per side. A typical county fits
+    at full 30 m resolution; larger extents are read decimated (from the COG
+    overviews, or from the 90 m DEM once display pixels are >= 90 m anyway).
+    """
     try:
         from shapely import wkt as shapely_wkt
         geom_wgs84 = shapely_wkt.loads(geom_wkt)
-        gdf = gpd.GeoDataFrame(geometry=[geom_wgs84], crs="EPSG:4326").to_crs("EPSG:4269")
-        geom_4269 = gdf.geometry.iloc[0]
     except Exception:
         return None, None, None
 
-    try:
-        with rasterio.open(DEM_PATH) as src:
-            out_image, out_transform = rio_mask(
-                src, [geom_4269.__geo_interface__], crop=True, filled=False,
-            )
-    except Exception:
-        return None, None, None
-
-    from rasterio.features import geometry_mask
-    dem_ma = out_image[0]  # numpy masked array: mask=True where outside polygon or DEM nodata
-
-    h, w = dem_ma.shape
-    if h == 0 or w == 0:
-        return None, None, None
-
-    # Polygon boundary mask (True = outside the county polygon)
-    poly_outside = geometry_mask(
-        [geom_4269.__geo_interface__],
-        out_shape=(h, w),
-        transform=out_transform,
-        invert=False,
+    dem, out_transform, dem_crs, poly_outside = _read_dem_for_geom(
+        geom_wgs84, DEM_OVERLAY_MAX_PX,
     )
-    # Inside-polygon nodata = masked by rasterio AND inside the polygon
-    inside_nodata = dem_ma.mask & ~poly_outside
-
-    dem = dem_ma.filled(np.nan).astype(np.float32)
+    if dem is None:
+        return None, None, None
+    h, w = dem.shape
 
     west  = out_transform.c
     north = out_transform.f
     east  = west  + w * out_transform.a
     south = north + h * out_transform.e
 
-    # Downsample for display — max 600 px per axis
-    MAX_PX = 600
-    step_h = max(1, h // MAX_PX)
-    step_w = max(1, w // MAX_PX)
-    dem_ds = dem[::step_h, ::step_w]
-    dem_disp = dem_ds * 3.28084 if unit_k == "Feet" else dem_ds
-    poly_outside_ds  = poly_outside[::step_h, ::step_w]
-    inside_nodata_ds = inside_nodata[::step_h, ::step_w]
+    dem_disp = dem * 3.28084 if unit_k == "Feet" else dem
+    poly_outside_ds = poly_outside
+    # 3DEP marks open ocean as nodata (the old 90 m DEM filled it with 0.0),
+    # so inside-polygon nodata is water, not a data gap: draw it transparent.
+    inside_nodata_ds = np.zeros_like(poly_outside)
 
     # 5 elevation classes + below-0 water — colours match BAND_COLORS_FT/M
     if unit_k == "Feet":
@@ -688,35 +815,20 @@ def get_dem_overlay(geom_wkt: str, unit_k: str):
         rgba[px] = [r, g, b, 205]
         label_arr[px] = lbl
 
-    # Mask out water bodies — USGS DEM stores water-surface elevation values
-    # (not NoData) for bays/ocean, so without this they render as coloured land.
-    if os.path.exists(WATER_MASK_PATH):
-        try:
-            from rasterio.warp import transform_geom as _tg
-            with rasterio.open(WATER_MASK_PATH) as wm:
-                _src_crs = "EPSG:4269"
-                _dst_crs = wm.crs.to_string() if wm.crs else _src_crs
-                _geom_for_wm = (
-                    _tg(_src_crs, _dst_crs, geom_4269.__geo_interface__)
-                    if _dst_crs != _src_crs else geom_4269.__geo_interface__
-                )
-                wm_image, _ = rio_mask(
-                    wm, [_geom_for_wm], crop=True, filled=True, nodata=0,
-                )
-            water_ds = wm_image[0][::step_h, ::step_w].astype(bool)
-            rgba[water_ds] = [0, 0, 0, 0]       # transparent for open water
-            label_arr[water_ds] = ""
-        except Exception:
-            pass
+    # Mask out water bodies — the DEM stores water-surface elevations for lakes
+    # and bays, so without this they render as coloured land. The NLCD mask is
+    # on its own (90 m) grid, so resample it onto this DEM window's grid.
+    water_ds = _water_mask_on_grid((h, w), out_transform, dem_crs)
+    if water_ds is not None:
+        rgba[water_ds] = [0, 0, 0, 0]       # transparent for open water
+        label_arr[water_ds] = ""
 
     # Outside polygon → fully transparent
     rgba[poly_outside_ds] = [0, 0, 0, 0]
-    # Inside polygon but DEM has no data (bridges, buildings, gaps) → neutral gray
-    rgba[inside_nodata_ds] = [160, 160, 160, 140]
+    # Inside polygon but DEM has no data (open water in 3DEP) → transparent
+    rgba[inside_nodata_ds] = [0, 0, 0, 0]
 
-    data_uri, img_bounds = _rgba_to_mercator_png(
-        rgba, out_transform, "EPSG:4269", step_h, step_w,
-    )
+    data_uri, img_bounds = _rgba_to_mercator_png(rgba, out_transform, dem_crs)
 
     # Hover grid — ~60×60 points across the county
     HOVER_N = 60
@@ -725,11 +837,13 @@ def get_dem_overlay(geom_wkt: str, unit_k: str):
     hdem   = dem_disp[::sh, ::sw]
     hlabel = label_arr[::sh, ::sw]
     hr, hc = hdem.shape
-    lon_arr = np.linspace(west, east,  hc)
-    lat_arr = np.linspace(north, south, hr)
+    # pixel centres of the sampled cells
+    lon_arr = west  + (np.arange(hc) * sw + 0.5) * out_transform.a
+    lat_arr = north + (np.arange(hr) * sh + 0.5) * out_transform.e
     lons_m, lats_m = np.meshgrid(lon_arr, lat_arr)
 
-    valid = ~np.isnan(hdem)
+    # no hover over water / outside the polygon (transparent pixels)
+    valid = ~np.isnan(hdem) & (rgba[::sh, ::sw, 3] > 0)
     hover = {
         "lons": lons_m[valid].tolist(),
         "lats": lats_m[valid].tolist(),
@@ -1158,18 +1272,7 @@ def get_waste_facilities_with_threshold():
 
     # Sample DEM elevation at each facility location
     if os.path.exists(DEM_PATH) and not _is_lfs_pointer_stub(DEM_PATH):
-        try:
-            with rasterio.open(DEM_PATH) as src:
-                _nd = src.nodata
-                _elevs = [v[0] for v in src.sample(zip(lons, lats))]
-            def _clean_elev(e):
-                e = float(e)
-                if _nd is not None and abs(e - float(_nd)) < 1:
-                    return np.nan
-                return e if np.isfinite(e) else np.nan
-            gdf["_elev_m"] = [_clean_elev(e) for e in _elevs]
-        except Exception:
-            gdf["_elev_m"] = np.nan
+        gdf["_elev_m"] = _sample_dem(lons, lats)
     else:
         gdf["_elev_m"] = np.nan
 
@@ -1380,7 +1483,8 @@ def _dem_legend_html(unit_k: str) -> str:
         f'<small style="margin-right:8px;">{label}</small>'
         for color, label in items
     )
-    return f'<div style="line-height:2;">{swatches}</div>'
+    return (f'<div style="line-height:2;">{swatches}'
+            f'<br><small style="color:#666;">DEM: {DEM_LABEL}, NAVD88</small></div>')
 
 
 def to_display_bands(df, use_feet):
@@ -4242,5 +4346,5 @@ st.caption(
     "Author: Bellah Harandi  |  "
     "Supervisors: Ivan David Haigh, Thomas Wahl, Christopher Emrich  |  "
     "University of Central Florida (UCF)  |  2026  |  "
-    "Data: WorldPop 100 m rasters + USGS 1/3 arc-second DEM"
+    f"Data: WorldPop 100 m rasters + {DEM_LABEL}"
 )
